@@ -84,34 +84,109 @@ class ManualLayerNorm(nn.LayerNorm):
         return out.type_as(inp)
 
 
+def make_layer_norm(d_model, impl):
+    if impl == "native":
+        return nn.LayerNorm(d_model)
+    if impl == "manual":
+        return ManualLayerNorm(d_model)
+    raise ValueError(impl)
+
+
 class Block(nn.Module):
     def __init__(self, d_model, d_inner, impl):
         super().__init__()
         self.ff1 = nn.Linear(d_model, d_inner)
         self.ff2 = nn.Linear(d_inner, d_model)
-        if impl == "native":
-            self.layer_norm = nn.LayerNorm(d_model)
-        elif impl == "manual":
-            self.layer_norm = ManualLayerNorm(d_model)
-        else:
-            raise ValueError(impl)
+        self.layer_norm = make_layer_norm(d_model, impl)
 
     def forward(self, x):
         h = self.ff2(torch.relu(self.ff1(x)))
         return self.layer_norm(x + h)
 
 
-class ReproModel(nn.Module):
-    def __init__(self, vocab_size, d_model, d_inner, layers, impl):
+def rel_shift(x):
+    zero_pad = torch.zeros(
+        (x.size(0), 1, *x.size()[2:]), device=x.device, dtype=x.dtype)
+    x_padded = torch.cat([zero_pad, x], dim=1)
+    x_padded = x_padded.view(x.size(1) + 1, x.size(0), *x.size()[2:])
+    return x_padded[1:].view_as(x)
+
+
+class TxLBlock(nn.Module):
+    def __init__(self, d_model, d_inner, n_head, d_head, max_klen, impl):
         super().__init__()
-        self.blocks = nn.ModuleList(
-            [Block(d_model, d_inner, impl) for _ in range(layers)])
+        self.n_head = n_head
+        self.d_head = d_head
+        self.scale = 1 / (d_head ** 0.5)
+        self.r_bias_scale = (d_model ** 0.5) / self.scale
+
+        self.q_net = nn.Linear(d_model, n_head * d_head, bias=False)
+        self.kv_net = nn.Linear(d_model, 2 * n_head * d_head, bias=False)
+        self.o_net = nn.Linear(n_head * d_head, d_model, bias=False)
+        self.attn_layer_norm = make_layer_norm(d_model, impl)
+
+        self.r_emb = nn.Parameter(torch.empty(max_klen, n_head, d_head))
+        self.r_w_bias = nn.Parameter(torch.empty(n_head, d_head))
+        self.r_bias = nn.Parameter(torch.empty(max_klen, n_head))
+
+        self.ff1 = nn.Linear(d_model, d_inner)
+        self.ff2 = nn.Linear(d_inner, d_model)
+        self.ff_layer_norm = make_layer_norm(d_model, impl)
+
+    def forward(self, w):
+        qlen, bsz = w.size(0), w.size(1)
+        klen = qlen
+
+        w_head_q = self.q_net(w).view(qlen, bsz, self.n_head, self.d_head)
+        w_head_k, w_head_v = torch.chunk(self.kv_net(w), 2, dim=-1)
+        w_head_k = w_head_k.view(klen, bsz, self.n_head, self.d_head)
+        w_head_v = w_head_v.view(klen, bsz, self.n_head, self.d_head)
+
+        r_emb = self.r_emb[-klen:]
+        r_bias = self.r_bias[-klen:]
+
+        rw_head_q = w_head_q + self.r_w_bias[None]
+        ac = torch.einsum("ibnd,jbnd->ijbn", (rw_head_q, w_head_k))
+        b = torch.einsum("ibnd,jnd->ijbn", (w_head_q, r_emb))
+        d = r_bias[None, :, None] * self.r_bias_scale
+        bd = rel_shift(b + d)
+
+        attn_score = (ac + bd) * self.scale
+        mask = torch.triu(
+            w.new_ones(qlen, klen), diagonal=1).bool()[:, :, None, None]
+        attn_score = attn_score.masked_fill(mask, -float("inf"))
+        attn_prob = F.softmax(attn_score, dim=1)
+
+        attn_vec = torch.einsum("ijbn,jbnd->ibnd", (attn_prob, w_head_v))
+        attn_vec = attn_vec.contiguous().view(
+            qlen, bsz, self.n_head * self.d_head)
+        x = self.attn_layer_norm(w + self.o_net(attn_vec))
+
+        h = self.ff2(torch.relu(self.ff1(x)))
+        return self.ff_layer_norm(x + h)
+
+
+class ReproModel(nn.Module):
+    def __init__(self, vocab_size, d_model, d_inner, layers, impl,
+                 model_type, n_head, d_head, max_klen, predict_len):
+        super().__init__()
+        self.predict_len = predict_len
+        if model_type == "simple":
+            self.blocks = nn.ModuleList(
+                [Block(d_model, d_inner, impl) for _ in range(layers)])
+        elif model_type == "txl":
+            self.blocks = nn.ModuleList([
+                TxLBlock(d_model, d_inner, n_head, d_head, max_klen, impl)
+                for _ in range(layers)
+            ])
+        else:
+            raise ValueError(model_type)
         self.out = nn.Linear(d_model, vocab_size)
 
     def forward(self, x):
         for block in self.blocks:
             x = block(x)
-        return self.out(x)
+        return self.out(x[-self.predict_len:])
 
 
 def init_weights(model, init_std):
@@ -123,6 +198,11 @@ def init_weights(model, init_std):
         elif isinstance(module, nn.LayerNorm):
             nn.init.normal_(module.weight, 1.0, init_std)
             nn.init.zeros_(module.bias)
+    for name, param in model.named_parameters():
+        if name.endswith("r_emb") or name.endswith("r_w_bias"):
+            nn.init.normal_(param, 0.0, init_std)
+        elif name.endswith("r_bias"):
+            nn.init.zeros_(param)
 
 
 def check_model(model, label, max_reports):
@@ -147,12 +227,17 @@ def main():
     parser = argparse.ArgumentParser(
         description="Small Apex AMP O2 LayerNorm backward NaN repro")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--model", default="simple", choices=["simple", "txl"])
     parser.add_argument("--impl", nargs="+", default=["native", "manual"],
                         choices=["native", "manual"])
     parser.add_argument("--seq_len", type=int, default=1)
+    parser.add_argument("--predict_len", type=int, default=1)
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--d_model", type=int, default=512)
     parser.add_argument("--d_inner", type=int, default=2048)
+    parser.add_argument("--n_head", type=int, default=8)
+    parser.add_argument("--d_head", type=int, default=64)
+    parser.add_argument("--max_klen", type=int, default=192)
     parser.add_argument("--layers", type=int, default=1)
     parser.add_argument("--vocab_size", type=int, default=16388)
     parser.add_argument("--init_std", type=float, default=0.013)
@@ -185,10 +270,14 @@ def main():
 
     all_ok = True
     for impl in args.impl:
-        print(f"\nCASE impl={impl} apex={not args.no_apex} opt_level={args.opt_level}")
+        print(
+            f"\nCASE model={args.model} impl={impl}"
+            f" apex={not args.no_apex} opt_level={args.opt_level}")
         torch.manual_seed(args.seed)
         model = ReproModel(
-            args.vocab_size, args.d_model, args.d_inner, args.layers, impl).to(device)
+            args.vocab_size, args.d_model, args.d_inner, args.layers, impl,
+            args.model, args.n_head, args.d_head, args.max_klen,
+            args.predict_len).to(device)
         init_weights(model, args.init_std)
         if apex is not None and args.fused_adam:
             optimizer = apex.optimizers.FusedAdam(
@@ -208,7 +297,7 @@ def main():
             device=device, dtype=param.dtype)
         target = torch.randint(
             0, args.vocab_size,
-            (args.seq_len * args.batch_size,),
+            (args.predict_len * args.batch_size,),
             device=device)
 
         optimizer.zero_grad()
