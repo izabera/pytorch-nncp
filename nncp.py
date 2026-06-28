@@ -114,6 +114,8 @@ parser.add_argument('--profiler', action='store_true',
                     help='Enable profiler')
 parser.add_argument('--compile', action='store_true',
                     help='compile the Transformer model with torch.compile')
+parser.add_argument('--timing', action='store_true',
+                    help='log detailed timing for the main compression loop')
 
 args = parser.parse_args()
 
@@ -500,6 +502,16 @@ def train():
     train_step = 0
     block_start = 0
     last_retrain_pos = 0
+    timing_names = ('data', 'zero', 'forward', 'cdf', 'cpu', 'arith', 'loss',
+                    'autograd', 'clip', 'optim', 'scale', 'total')
+    timing_totals = {name: 0.0 for name in timing_names}
+    timing_steps = 0
+
+    def timing_mark():
+        if args.timing and args.cuda:
+            torch.cuda.synchronize()
+        return time.perf_counter()
+
     while block_start < file_len:
         block_len = min(file_len - block_start, args.block_len)
 
@@ -513,6 +525,10 @@ def train():
         stream_pos = 0
         mems = tuple()
         while (stream_pos + tgt_len) <= stream_len:
+            if args.timing:
+                timing_step_start = timing_mark()
+                timing_last = timing_step_start
+
             # build the tensor
             data0 = []
             for j in range(0, tgt_len + ext_tgt_len):
@@ -524,13 +540,27 @@ def train():
                     data1 = file_data[pos: pos + block_stride * batch_size: block_stride]
                 data0.append(data1)
             data = torch.LongTensor(data0).to(device)
+            if args.timing:
+                timing_now = timing_mark()
+                timing_totals['data'] += timing_now - timing_last
+                timing_last = timing_now
+
+            optimizer.zero_grad()
+            if args.timing:
+                timing_now = timing_mark()
+                timing_totals['zero'] += timing_now - timing_last
+                timing_last = timing_now
 
             # apply the model
 
-            optimizer.zero_grad()
             with torch.amp.autocast('cuda', enabled=args.fp16, dtype=torch.float16):
                 ret = model(data, tgt_len, *mems)
             output, mems = ret[0], ret[1:]
+            if args.timing:
+                timing_now = timing_mark()
+                timing_totals['forward'] += timing_now - timing_last
+                timing_last = timing_now
+
             logit = F.log_softmax(output.float(), -1)
 
             if tgt_len == 1:
@@ -539,7 +569,15 @@ def train():
                 freq = torch.round(prob * 10000000).int()
                 freq = torch.max(freq, freq.new_ones(freq.size()))
                 freq = torch.cumsum(freq, -1)
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['cdf'] += timing_now - timing_last
+                    timing_last = timing_now
                 freq = freq.cpu()
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['cpu'] += timing_now - timing_last
+                    timing_last = timing_now
                 
                 target0 = []
                 for j in range(tgt_len):
@@ -553,12 +591,24 @@ def train():
                             sym = file_data[pos]
                             arith_enc.write(freq_tab, sym)
                         target0.append(sym)
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['arith'] += timing_now - timing_last
+                    timing_last = timing_now
             else:
                 # faster version for testing without arithmetic coding
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['cdf'] += timing_now - timing_last
+                    timing_last = timing_now
                 target0 = []
                 for j in range(tgt_len):
                     pos = block_start + stream_pos + j
                     target0 += file_data[pos: pos + block_stride * batch_size: block_stride]
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['arith'] += timing_now - timing_last
+                    timing_last = timing_now
                 
             # compute the loss
             target = torch.LongTensor(target0).to(device)
@@ -567,21 +617,58 @@ def train():
             
             n_output_bits += loss.float().sum().item() / math.log(2)
             loss = loss.float().mean()
+            if args.timing:
+                timing_now = timing_mark()
+                timing_totals['loss'] += timing_now - timing_last
+                timing_last = timing_now
+
             if args.fp16:
                 amp_scaler.scale(loss).backward()
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['autograd'] += timing_now - timing_last
+                    timing_last = timing_now
                 amp_scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['clip'] += timing_now - timing_last
+                    timing_last = timing_now
             else:
                 loss.backward()
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['autograd'] += timing_now - timing_last
+                    timing_last = timing_now
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['clip'] += timing_now - timing_last
+                    timing_last = timing_now
 
             # simpler than an explicit LR scheduler
             optimizer.param_groups[0]['lr'] = eval_lr_schedule(train_step, lr_schedule)
             if args.fp16:
                 amp_scaler.step(optimizer)
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['optim'] += timing_now - timing_last
+                    timing_last = timing_now
                 amp_scaler.update()
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['scale'] += timing_now - timing_last
+                    timing_last = timing_now
             else:
                 optimizer.step()
+                if args.timing:
+                    timing_now = timing_mark()
+                    timing_totals['optim'] += timing_now - timing_last
+                    timing_last = timing_now
+            if args.timing:
+                timing_now = timing_mark()
+                timing_totals['total'] += timing_now - timing_step_start
+                timing_steps += 1
 
             # statistics
             n_input_symbs += batch_size * tgt_len
@@ -598,6 +685,16 @@ def train():
                                  (n_input_symbs - last_n_input_symbs) / ((cur_time - last_time) * 1000.0),
                                  optimizer.param_groups[0]['lr'])
                 logging(log_str)
+                if args.timing and timing_steps > 0:
+                    ms = {name: timing_totals[name] * 1000.0 / timing_steps
+                          for name in timing_names}
+                    logging("T {:8d} steps={:5d} ms/step total={:7.2f} data={:6.2f} zero={:5.2f} fwd={:6.2f} cdf={:6.2f} cpu={:6.2f} arith={:6.2f} loss={:6.2f} grad={:6.2f} clip={:6.2f} opt={:6.2f} scale={:5.2f}".format(
+                        train_step, timing_steps, ms['total'], ms['data'],
+                        ms['zero'], ms['forward'], ms['cdf'], ms['cpu'],
+                        ms['arith'], ms['loss'], ms['autograd'], ms['clip'],
+                        ms['optim'], ms['scale']))
+                    timing_totals = {name: 0.0 for name in timing_names}
+                    timing_steps = 0
                 if plot_file is not None:
                     plot_file.write("{:10d} {:10.0f}\n".format(n_input_symbs,
                                                            n_output_bits / 8))
