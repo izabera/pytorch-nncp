@@ -145,12 +145,9 @@ if args.fp16:
     if not args.cuda:
         print('WARNING: --fp16 requires --cuda, ignoring --fp16 option')
         args.fp16 = False
-    else:
-        try:
-            import apex
-        except:
-            print('WARNING: apex not installed, ignoring --fp16 option')
-            args.fp16 = False
+    elif not hasattr(torch, 'amp'):
+        print('WARNING: torch.amp not available, ignoring --fp16 option')
+        args.fp16 = False
 
 device = torch.device('cuda' if args.cuda else 'cpu')
 
@@ -299,20 +296,14 @@ lr_schedule = parse_lr_schedule(args.lr)
 if args.retrain_period != 0:
     retrain_lr_schedule = parse_lr_schedule(args.retrain_lr)
     
-if args.fp16:
-    adam_opt = apex.optimizers.FusedAdam
-else:
-    adam_opt = optim.Adam
+adam_opt = optim.Adam
 
 optimizer = adam_opt(model.parameters(), lr=lr_schedule[0], betas=(0.0, 0.9999), eps = args.adam_eps, weight_decay=0.0)
 
 if args.retrain_period != 0:
     retrain_optimizer_state = optimizer.state_dict()
 
-if args.fp16:
-    # If args.dynamic_loss_scale is False, static_loss_scale will be used.
-    # If args.dynamic_loss_scale is True, it will take precedence over static_loss_scale.
-    model, optimizer = apex.amp.initialize(model, optimizer, opt_level="O2")
+amp_scaler = torch.amp.GradScaler('cuda', enabled=args.fp16)
 
 
     
@@ -381,28 +372,31 @@ def retrain(file_data, file_pos):
         # apply the model
         
         optimizer.zero_grad()
-        ret = model(data, tgt_len, *mems)
+        with torch.amp.autocast('cuda', enabled=args.fp16, dtype=torch.float16):
+            ret = model(data, tgt_len, *mems)
         output, mems = ret[0], ret[1:]
 
-        logit = F.log_softmax(output, -1)
+        logit = F.log_softmax(output.float(), -1)
         logit = torch.reshape(logit, (tgt_len * batch_size, logit.size(2)))
         loss = F.nll_loss(logit, target, reduction='none')
         
         n_bits += loss.float().sum().item() / math.log(2)
-        loss = loss.float().mean().type_as(loss)
+        loss = loss.float().mean()
         if args.fp16:
-            with apex.amp.scale_loss(loss, optimizer) as scaled_loss:
-                scaled_loss.backward()
-            torch.nn.utils.clip_grad_norm_(apex.amp.master_params(optimizer),
-                                           args.clip)
+            amp_scaler.scale(loss).backward()
+            amp_scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
         else:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
 
         # simpler than an explicit LR scheduler
         optimizer.param_groups[0]['lr'] = eval_lr_schedule(retrain_train_step, retrain_lr_schedule)
-            
-        optimizer.step()
+        if args.fp16:
+            amp_scaler.step(optimizer)
+            amp_scaler.update()
+        else:
+            optimizer.step()
         
         n_syms = (stream_pos - last_disp_pos) * batch_size
         if n_syms >= args.log_interval:
@@ -526,11 +520,12 @@ def train():
             # apply the model
 
             optimizer.zero_grad()
-            ret = model(data, tgt_len, *mems)
+            with torch.amp.autocast('cuda', enabled=args.fp16, dtype=torch.float16):
+                ret = model(data, tgt_len, *mems)
             output, mems = ret[0], ret[1:]
 
             if tgt_len == 1:
-                prob = F.softmax(output.detach(), -1)
+                prob = F.softmax(output.detach().float(), -1)
                 # convert to cumulative frequency table
                 freq = torch.round(prob * 10000000).int()
                 freq = torch.max(freq, freq.new_ones(freq.size()))
@@ -558,24 +553,27 @@ def train():
                 
             # compute the loss
             target = torch.LongTensor(target0).to(device)
-            logit = F.log_softmax(output, -1)
+            logit = F.log_softmax(output.float(), -1)
             logit = torch.reshape(logit, (tgt_len * batch_size, logit.size(2)))
             loss = F.nll_loss(logit, target, reduction='none')
             
             n_output_bits += loss.float().sum().item() / math.log(2)
-            loss = loss.float().mean().type_as(loss)
+            loss = loss.float().mean()
             if args.fp16:
-                with apex.amp.scale_loss(loss, optimizer) as scaled_loss:
-                    scaled_loss.backward()
-                torch.nn.utils.clip_grad_norm_(apex.amp.master_params(optimizer),
-                                               args.clip)
+                amp_scaler.scale(loss).backward()
+                amp_scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
             else:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
 
             # simpler than an explicit LR scheduler
             optimizer.param_groups[0]['lr'] = eval_lr_schedule(train_step, lr_schedule)
-            optimizer.step()
+            if args.fp16:
+                amp_scaler.step(optimizer)
+                amp_scaler.update()
+            else:
+                optimizer.step()
 
             # statistics
             n_input_symbs += batch_size * tgt_len
@@ -631,4 +629,3 @@ if args.profiler:
     print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=20))
 else:
     train()
-
