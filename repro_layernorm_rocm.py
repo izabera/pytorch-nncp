@@ -1,4 +1,28 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "pytorch-triton-rocm>=2.1.0; sys_platform == 'linux'",
+#   "torch>=2.12.1",
+#   "triton-rocm>=3.0.0rc1; sys_platform == 'linux'",
+# ]
+#
+# [tool.uv.sources]
+# torch = [
+#   { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
+# ]
+# pytorch-triton-rocm = [
+#   { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
+# ]
+# triton-rocm = [
+#   { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
+# ]
+#
+# [[tool.uv.index]]
+# name = "pytorch-rocm"
+# url = "https://download.pytorch.org/whl/rocm7.2"
+# explicit = true
+# ///
 import argparse
 import os
 
@@ -54,6 +78,15 @@ def native_layer_norm(x, weight, bias, eps):
     return F.layer_norm(x, (x.size(-1),), weight, bias, eps)
 
 
+def native_cast_layer_norm(x, weight, bias, eps):
+    y = F.layer_norm(
+        x.float(), (x.size(-1),),
+        weight.float() if weight is not None else None,
+        bias.float() if bias is not None else None,
+        eps)
+    return y.to(dtype=x.dtype)
+
+
 def manual_layer_norm(x, weight, bias, eps):
     x32 = x.float()
     mean = x32.mean(dim=-1, keepdim=True)
@@ -65,6 +98,7 @@ def manual_layer_norm(x, weight, bias, eps):
 
 
 def make_tensors(args, device, dtype):
+    param_dtype = dtype if args.param_dtype == "same" else parse_dtype(args.param_dtype)
     torch.manual_seed(args.seed)
     x = torch.randn(
         args.seq_len, args.batch_size, args.d_model,
@@ -72,22 +106,30 @@ def make_tensors(args, device, dtype):
     x = (x * args.input_scale + args.input_offset).to(dtype).requires_grad_()
     weight = torch.empty(args.d_model, device=device, dtype=torch.float32)
     weight.normal_(1.0, args.weight_std)
-    weight = weight.to(dtype).requires_grad_()
-    bias = torch.zeros(args.d_model, device=device, dtype=dtype).requires_grad_()
+    weight = weight.to(param_dtype).requires_grad_()
+    bias = torch.zeros(args.d_model, device=device, dtype=param_dtype).requires_grad_()
     return x, weight, bias
 
 
 def run_case(args, impl, loss_kind, device, dtype):
     x, weight, bias = make_tensors(args, device, dtype)
-    layer_norm = native_layer_norm if impl == "native" else manual_layer_norm
+    layer_norms = {
+        "native": native_layer_norm,
+        "native_cast": native_cast_layer_norm,
+        "manual": manual_layer_norm,
+    }
+    layer_norm = layer_norms[impl]
 
-    print(f"\nCASE impl={impl} loss={loss_kind} dtype={dtype}")
+    print(
+        f"\nCASE impl={impl} loss={loss_kind} dtype={dtype}"
+        f" param_dtype={weight.dtype} loss_scale={args.loss_scale:g}")
     y = layer_norm(x, weight, bias, args.eps)
     forward_ok = summarize("forward y", y)
 
     if loss_kind == "gradout":
         torch.manual_seed(args.seed + 1)
         grad_out = torch.randn_like(y.float()) * args.grad_scale
+        grad_out = grad_out * args.loss_scale
         torch.autograd.backward(y, grad_out.to(dtype=y.dtype))
         loss_ok = True
     else:
@@ -104,7 +146,14 @@ def run_case(args, impl, loss_kind, device, dtype):
         log_prob = F.log_softmax(logits.reshape(-1, args.vocab_size), dim=-1)
         losses = F.nll_loss(log_prob, target, reduction="none")
         loss_ok = summarize("losses", losses)
-        losses.mean().backward()
+        (losses.mean() * args.loss_scale).backward()
+    if args.loss_scale != 1.0:
+        if x.grad is not None:
+            x.grad.div_(args.loss_scale)
+        if weight.grad is not None:
+            weight.grad.div_(args.loss_scale)
+        if bias.grad is not None:
+            bias.grad.div_(args.loss_scale)
 
     x_grad_ok = summarize("x.grad", x.grad)
     weight_grad_ok = summarize("weight.grad", weight.grad)
@@ -120,6 +169,9 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", default="float32",
                         choices=["float32", "fp32", "float16", "fp16", "bfloat16", "bf16"])
+    parser.add_argument("--param_dtype", default="same",
+                        choices=["same", "float32", "fp32", "float16", "fp16", "bfloat16", "bf16"],
+                        help="dtype for LayerNorm weight/bias; 'same' matches --dtype")
     parser.add_argument("--seq_len", type=int, default=1)
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--d_model", type=int, default=512)
@@ -130,9 +182,10 @@ def main():
     parser.add_argument("--input_offset", type=float, default=0.0)
     parser.add_argument("--weight_std", type=float, default=0.02)
     parser.add_argument("--grad_scale", type=float, default=1e-3)
+    parser.add_argument("--loss_scale", type=float, default=1.0)
     parser.add_argument("--proj_std", type=float, default=0.02)
     parser.add_argument("--impl", nargs="+", default=["native", "manual"],
-                        choices=["native", "manual"])
+                        choices=["native", "native_cast", "manual"])
     parser.add_argument("--loss", nargs="+", default=["gradout", "nll"],
                         choices=["gradout", "nll"])
     parser.add_argument("--no_deterministic", action="store_true")
