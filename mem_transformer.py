@@ -32,11 +32,15 @@ class GELU(nn.Module):
 
 class FP32LayerNorm(nn.LayerNorm):
     def forward(self, inp):
-        output = F.layer_norm(
-            inp.float(), self.normalized_shape,
-            self.weight.float() if self.weight is not None else None,
-            self.bias.float() if self.bias is not None else None,
-            self.eps)
+        x = inp.float()
+        mean = x.mean(dim=-1, keepdim=True)
+        centered = x - mean
+        var = centered.pow(2).mean(dim=-1, keepdim=True)
+        output = centered * torch.rsqrt(var + self.eps)
+        if self.weight is not None:
+            output = output * self.weight.float()
+        if self.bias is not None:
+            output = output + self.bias.float()
         return output.type_as(inp)
 
 def make_layer_norm(d_model, fp32_layer_norm=False):
