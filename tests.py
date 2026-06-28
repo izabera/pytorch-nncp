@@ -2,11 +2,20 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "torch==2.12.1+rocm7.2; sys_platform == 'linux'",
+#   "numpy>=2.2.6",
+#   "pytorch-triton-rocm>=2.1.0",
+#   "torch==2.11+rocm7.2; sys_platform == 'linux'",
+#   "triton-rocm>=3.0.0rc1",
 # ]
 #
 # [tool.uv.sources]
 # torch = [
+#   { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
+# ]
+# pytorch-triton-rocm = [
+#   { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
+# ]
+# triton-rocm = [
 #   { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
 # ]
 #
@@ -50,6 +59,7 @@ def main():
 
     y = F.layer_norm(x, (512,), weight, bias)
 
+    torch.manual_seed(1112)
     y.backward(torch.randn_like(y))
 
     ok = finite_report("weight.grad", weight.grad)
