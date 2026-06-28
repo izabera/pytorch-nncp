@@ -59,7 +59,7 @@ python nncp.py $nncp_args \
        --tgt_len 1 \
        --ext_tgt_len 31 \
        --mem_len 160 \
-       --batch_size 64 \
+       --batch_size 48 \
        --init_std 0.013 \
        --adam_eps 1e-9 \
        --clip 0.25 \
