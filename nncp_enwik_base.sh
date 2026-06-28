@@ -43,6 +43,7 @@ python nncp.py $nncp_args \
        --debug \
        --cuda \
        --fp16 \
+       --compile \
        --vocab_size 16388  \
        --block_len 500000 \
        --n_layer 12 \

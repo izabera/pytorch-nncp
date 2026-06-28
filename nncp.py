@@ -112,6 +112,8 @@ parser.add_argument('--retrain_lr', type=str,
                     help='retrain learning rate (syntax: lr0[,step1,lr1,...])')
 parser.add_argument('--profiler', action='store_true',
                     help='Enable profiler')
+parser.add_argument('--compile', action='store_true',
+                    help='compile the Transformer model with torch.compile')
 
 args = parser.parse_args()
 
@@ -237,6 +239,12 @@ if args.retrain_period != 0:
     args.retrain_period = round(args.retrain_period / args.block_len) * args.block_len
 
 model = model.to(device)
+if args.compile:
+    if not hasattr(torch, 'compile'):
+        print('WARNING: torch.compile not available, ignoring --compile option')
+        args.compile = False
+    else:
+        model = torch.compile(model)
 
 def lerp(a, b, t):
     return a + (b - a) * t
