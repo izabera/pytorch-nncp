@@ -306,7 +306,7 @@ if args.retrain_period != 0:
     
 adam_opt = optim.Adam
 
-optimizer = adam_opt(model.parameters(), lr=lr_schedule[0], betas=(0.0, 0.9999), eps = args.adam_eps, weight_decay=0.0)
+optimizer = adam_opt(model.parameters(), lr=lr_schedule[0], betas=(0.0, 0.9999), eps = args.adam_eps, weight_decay=0.0, fused=True)
 
 if args.retrain_period != 0:
     retrain_optimizer_state = optimizer.state_dict()
