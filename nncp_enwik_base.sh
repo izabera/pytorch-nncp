@@ -36,13 +36,30 @@ else
     nncp_args="--decompress --input $cmpfile --output $ppoutfile"
 fi
 
+adam_eps="${NNCP_ADAM_EPS:-1e-4}"
+
+fp16_args=()
+if [ "${NNCP_FP16:-1}" != "0" ]; then
+    fp16_args=(--fp16)
+fi
+
+nan_debug_args=()
+if [ "${NNCP_NAN_DEBUG:-1}" != "0" ]; then
+    nan_debug_args=(--nan_debug --nan_debug_steps "${NNCP_NAN_DEBUG_STEPS:-20}")
+fi
+
+layer_norm_args=()
+if [ "${NNCP_FP32_LAYER_NORM:-1}" != "0" ]; then
+    layer_norm_args=(--fp32_layer_norm)
+fi
+
 # needed for deterministic PyTorch
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
-python nncp.py $nncp_args \
+uv run nncp.py $nncp_args \
        --debug \
        --cuda \
-       --fp16 \
+       "${fp16_args[@]}" \
        --vocab_size 16388  \
        --block_len 500000 \
        --n_layer 12 \
@@ -50,6 +67,7 @@ python nncp.py $nncp_args \
        --n_head 8 \
        --d_head 64 \
        --d_inner 2048 \
+       "${layer_norm_args[@]}" \
        --attn_type 1 \
        --tied_r_bias \
        --dropout 0.25 \
@@ -60,7 +78,7 @@ python nncp.py $nncp_args \
        --mem_len 160 \
        --batch_size 64 \
        --init_std 0.013 \
-       --adam_eps 1e-9 \
+       --adam_eps "$adam_eps" \
        --clip 0.25 \
        --retrain_period 500000 \
        --retrain_len 10000000 \
@@ -68,6 +86,7 @@ python nncp.py $nncp_args \
        --retrain_mem_len 128 \
        --retrain_batch_size 32 \
        --retrain_lr 4.0e-4,13000,2.0e-4,93000,1.0e-4,163000,5.0e-5,1911300,1.6e-5 \
+       "${nan_debug_args[@]}" \
        --gelu
 
 

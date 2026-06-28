@@ -30,6 +30,20 @@ class GELU(nn.Module):
     def forward(self, inp):
         return inp * torch.sigmoid(inp * 1.702)
 
+class FP32LayerNorm(nn.LayerNorm):
+    def forward(self, inp):
+        output = F.layer_norm(
+            inp.float(), self.normalized_shape,
+            self.weight.float() if self.weight is not None else None,
+            self.bias.float() if self.bias is not None else None,
+            self.eps)
+        return output.type_as(inp)
+
+def make_layer_norm(d_model, fp32_layer_norm=False):
+    if fp32_layer_norm:
+        return FP32LayerNorm(d_model)
+    return nn.LayerNorm(d_model)
+
 class PositionalEmbedding(nn.Module):
     def __init__(self, demb):
         super(PositionalEmbedding, self).__init__()
@@ -50,7 +64,8 @@ class PositionalEmbedding(nn.Module):
 
 
 class PositionwiseFF(nn.Module):
-    def __init__(self, d_model, d_inner, dropout, pre_lnorm=False, use_gelu = False):
+    def __init__(self, d_model, d_inner, dropout, pre_lnorm=False,
+                 use_gelu = False, fp32_layer_norm=False):
         super(PositionwiseFF, self).__init__()
 
         self.d_model = d_model
@@ -72,7 +87,7 @@ class PositionwiseFF(nn.Module):
             nn.Dropout(dropout),
         )
 
-        self.layer_norm = nn.LayerNorm(d_model)
+        self.layer_norm = make_layer_norm(d_model, fp32_layer_norm)
 
         self.pre_lnorm = pre_lnorm
 
@@ -94,7 +109,7 @@ class PositionwiseFF(nn.Module):
 
 class MultiHeadAttn(nn.Module):
     def __init__(self, n_head, d_model, d_head, dropout, dropatt=0, 
-                 pre_lnorm=False):
+                 pre_lnorm=False, fp32_layer_norm=False):
         super(MultiHeadAttn, self).__init__()
 
         self.n_head = n_head
@@ -109,7 +124,7 @@ class MultiHeadAttn(nn.Module):
         self.dropatt = nn.Dropout(dropatt)
         self.o_net = nn.Linear(n_head * d_head, d_model, bias=False)
 
-        self.layer_norm = nn.LayerNorm(d_model)
+        self.layer_norm = make_layer_norm(d_model, fp32_layer_norm)
 
         self.scale = 1 / (d_head ** 0.5)
 
@@ -168,7 +183,8 @@ class MultiHeadAttn(nn.Module):
 
 class RelMultiHeadAttn(nn.Module):
     def __init__(self, n_head, d_model, d_head, dropout, dropatt=0,
-                 tgt_len=None, ext_len=None, mem_len=None, pre_lnorm=False, use_gelu= False):
+                 tgt_len=None, ext_len=None, mem_len=None, pre_lnorm=False,
+                 use_gelu= False, fp32_layer_norm=False):
         super(RelMultiHeadAttn, self).__init__()
 
         self.n_head = n_head
@@ -183,7 +199,7 @@ class RelMultiHeadAttn(nn.Module):
         self.dropatt = nn.Dropout(dropatt)
         self.o_net = nn.Linear(n_head * d_head, d_model, bias=False)
 
-        self.layer_norm = nn.LayerNorm(d_model)
+        self.layer_norm = make_layer_norm(d_model, fp32_layer_norm)
 
         self.scale = 1 / (d_head ** 0.5)
 
@@ -402,7 +418,9 @@ class DecoderLayer(nn.Module):
 
         self.dec_attn = MultiHeadAttn(n_head, d_model, d_head, dropout, **kwargs)
         self.pos_ff = PositionwiseFF(d_model, d_inner, dropout, 
-                                     pre_lnorm=kwargs.get('pre_lnorm'), use_gelu=kwargs.get('use_gelu'))
+                                     pre_lnorm=kwargs.get('pre_lnorm'),
+                                     use_gelu=kwargs.get('use_gelu'),
+                                     fp32_layer_norm=kwargs.get('fp32_layer_norm', False))
 
     def forward(self, dec_inp, dec_attn_mask=None, mems=None):
 
@@ -420,7 +438,9 @@ class RelLearnableDecoderLayer(nn.Module):
         self.dec_attn = RelLearnableMultiHeadAttn(n_head, d_model, d_head, dropout,
                                          **kwargs)
         self.pos_ff = PositionwiseFF(d_model, d_inner, dropout, 
-                                     pre_lnorm=kwargs.get('pre_lnorm'), use_gelu=kwargs.get('use_gelu'))
+                                     pre_lnorm=kwargs.get('pre_lnorm'),
+                                     use_gelu=kwargs.get('use_gelu'),
+                                     fp32_layer_norm=kwargs.get('fp32_layer_norm', False))
 
     def forward(self, dec_inp, r_emb, r_w_bias, r_bias, dec_attn_mask=None, mems=None):
 
@@ -439,7 +459,9 @@ class RelPartialLearnableDecoderLayer(nn.Module):
         self.dec_attn = RelPartialLearnableMultiHeadAttn(n_head, d_model,
                             d_head, dropout, **kwargs)
         self.pos_ff = PositionwiseFF(d_model, d_inner, dropout, 
-                                     pre_lnorm=kwargs.get('pre_lnorm'), use_gelu=kwargs.get('use_gelu'))
+                                     pre_lnorm=kwargs.get('pre_lnorm'),
+                                     use_gelu=kwargs.get('use_gelu'),
+                                     fp32_layer_norm=kwargs.get('fp32_layer_norm', False))
 
     def forward(self, dec_inp, r, r_w_bias, r_r_bias, dec_attn_mask=None, mems=None):
 
@@ -457,7 +479,7 @@ class MemTransformerLM(nn.Module):
                  tgt_len=None, ext_len=None, mem_len=None, 
                  cutoffs=[], adapt_inp=False,
                  same_length=False, attn_type=0, clamp_len=-1, 
-                 tied_r_bias=False, use_gelu=False):
+                 tied_r_bias=False, use_gelu=False, fp32_layer_norm=False):
         super(MemTransformerLM, self).__init__()
         self.n_token = n_token
 
@@ -489,7 +511,8 @@ class MemTransformerLM(nn.Module):
                     RelPartialLearnableDecoderLayer(
                         n_head, d_model, d_head, d_inner, dropout,
                         tgt_len=tgt_len, ext_len=ext_len, mem_len=mem_len,
-                        dropatt=dropatt, pre_lnorm=pre_lnorm, use_gelu=use_gelu)
+                        dropatt=dropatt, pre_lnorm=pre_lnorm,
+                        use_gelu=use_gelu, fp32_layer_norm=fp32_layer_norm)
                 )
         elif attn_type == 1: # learnable embeddings
             for i in range(n_layer):
@@ -497,14 +520,16 @@ class MemTransformerLM(nn.Module):
                     RelLearnableDecoderLayer(
                         n_head, d_model, d_head, d_inner, dropout,
                         tgt_len=tgt_len, ext_len=ext_len, mem_len=mem_len,
-                        dropatt=dropatt, pre_lnorm=pre_lnorm, use_gelu=use_gelu)
+                        dropatt=dropatt, pre_lnorm=pre_lnorm,
+                        use_gelu=use_gelu, fp32_layer_norm=fp32_layer_norm)
                 )
         elif attn_type in [2, 3]: # absolute embeddings
             for i in range(n_layer):
                 self.layers.append(
                     DecoderLayer(
                         n_head, d_model, d_head, d_inner, dropout,
-                        dropatt=dropatt, pre_lnorm=pre_lnorm, use_gelu=use_gelu)
+                        dropatt=dropatt, pre_lnorm=pre_lnorm,
+                        use_gelu=use_gelu, fp32_layer_norm=fp32_layer_norm)
                 )
 
         self.out_layer = nn.Linear(d_model, n_token)

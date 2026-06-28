@@ -73,6 +73,8 @@ parser.add_argument('--cuda', action='store_true',
                     help='use CUDA')
 parser.add_argument('--pre_lnorm', action='store_true',
                     help='apply LayerNorm to the input instead of the output')
+parser.add_argument('--fp32_layer_norm', action='store_true',
+                    help='compute LayerNorm in float32; useful for mixed precision on ROCm')
 parser.add_argument('--log-interval', type=int, default=100,
                     help='report interval')
 parser.add_argument('--work_dir', default='LM-TFM', type=str,
@@ -112,6 +114,12 @@ parser.add_argument('--retrain_lr', type=str,
                     help='retrain learning rate (syntax: lr0[,step1,lr1,...])')
 parser.add_argument('--profiler', action='store_true',
                     help='Enable profiler')
+parser.add_argument('--nan_debug', action='store_true',
+                    help='check tensors, gradients, parameters, and optimizer state for NaN/Inf')
+parser.add_argument('--nan_debug_steps', type=int, default=20,
+                    help='number of train/retrain steps to check when --nan_debug is enabled; <= 0 checks all steps')
+parser.add_argument('--nan_debug_max_reports', type=int, default=20,
+                    help='maximum number of non-finite parameters/gradients to report per model check')
 
 args = parser.parse_args()
 
@@ -219,7 +227,8 @@ model = MemTransformerLM(args.vocab_size, args.n_layer, args.n_head, args.d_mode
         ext_len=0, mem_len=args.mem_len, cutoffs=cutoffs,
         same_length=args.same_length, attn_type=args.attn_type,
         clamp_len=args.clamp_len,
-        tied_r_bias = args.tied_r_bias, use_gelu = args.gelu)
+        tied_r_bias = args.tied_r_bias, use_gelu = args.gelu,
+        fp32_layer_norm=args.fp32_layer_norm)
 
 for name, module in model.named_modules():
     weights_init(module, name)
@@ -305,7 +314,7 @@ if args.fp16:
 else:
     adam_opt = optim.Adam
 
-optimizer = adam_opt(model.parameters(), lr=lr_schedule[0], betas=(0, 0.9999), eps = args.adam_eps, weight_decay=0.0)
+optimizer = adam_opt(model.parameters(), lr=lr_schedule[0], betas=(0.0, 0.9999), eps = args.adam_eps, weight_decay=0.0)
 
 if args.retrain_period != 0:
     retrain_optimizer_state = optimizer.state_dict()
@@ -335,6 +344,94 @@ def show_header():
     if header_disp == 0:
         logging("M     STEP       SIZE      CSIZE locBPS    BPS   kS/s       LR");
         header_disp = (header_disp + 1) % 20
+
+def nan_debug_active(step):
+    return args.nan_debug and (args.nan_debug_steps <= 0 or step < args.nan_debug_steps)
+
+def nan_debug_summarize_tensor(tag, name, tensor):
+    if not args.nan_debug:
+        return
+    if tensor is None:
+        logging("NAN_DEBUG {} {}: None".format(tag, name))
+        return
+    if not torch.is_tensor(tensor):
+        logging("NAN_DEBUG {} {}: {}".format(tag, name, tensor))
+        return
+    with torch.no_grad():
+        t = tensor.detach()
+        msg = "NAN_DEBUG {} {}: shape={} dtype={} device={}".format(
+            tag, name, tuple(t.size()), t.dtype, t.device)
+        if t.numel() == 0:
+            logging(msg + " empty")
+            return
+        if t.is_floating_point():
+            finite = torch.isfinite(t)
+            finite_count = finite.sum().item()
+            nan_count = torch.isnan(t).sum().item()
+            inf_count = torch.isinf(t).sum().item()
+            msg += " finite={}/{} nan={} inf={}".format(
+                finite_count, t.numel(), nan_count, inf_count)
+            if finite_count > 0:
+                finite_t = t[finite].float()
+                msg += " min={:.6g} max={:.6g} mean={:.6g}".format(
+                    finite_t.min().item(), finite_t.max().item(),
+                    finite_t.mean().item())
+        else:
+            msg += " min={} max={}".format(t.min().item(), t.max().item())
+        logging(msg)
+
+def nan_debug_require_finite(tag, name, tensor):
+    if tensor is None or not tensor.is_floating_point():
+        return
+    with torch.no_grad():
+        if torch.isfinite(tensor).all().item():
+            return
+    nan_debug_summarize_tensor(tag, name, tensor)
+    raise RuntimeError("NAN_DEBUG {} found non-finite tensor {}".format(tag, name))
+
+def nan_debug_collect_nonfinite(tag, name, tensor, bad_names):
+    if tensor is None or not tensor.is_floating_point():
+        return
+    with torch.no_grad():
+        if torch.isfinite(tensor).all().item():
+            return
+    if args.nan_debug_max_reports <= 0 or len(bad_names) < args.nan_debug_max_reports:
+        nan_debug_summarize_tensor(tag, name, tensor)
+    bad_names.append(name)
+
+def nan_debug_check_model(tag, check_grads=False):
+    if not args.nan_debug:
+        return
+    bad_names = []
+    for name, param in model.named_parameters():
+        nan_debug_collect_nonfinite(tag, "param " + name, param, bad_names)
+        if check_grads:
+            nan_debug_collect_nonfinite(tag, "grad " + name, param.grad, bad_names)
+    if args.fp16:
+        for idx, param in enumerate(apex.amp.master_params(optimizer)):
+            nan_debug_collect_nonfinite(
+                tag, "amp_master_param[{}]".format(idx), param, bad_names)
+    if bad_names:
+        report_names = bad_names
+        if args.nan_debug_max_reports > 0:
+            report_names = bad_names[:args.nan_debug_max_reports]
+        suffix = ""
+        if len(report_names) < len(bad_names):
+            suffix = " and {} more".format(len(bad_names) - len(report_names))
+        raise RuntimeError(
+            "NAN_DEBUG {} found non-finite model tensors: {}{}".format(
+                tag, ", ".join(report_names), suffix))
+
+def nan_debug_check_optimizer_state(tag):
+    if not args.nan_debug:
+        return
+    for param_idx, state in enumerate(optimizer.state.values()):
+        for state_name, state_value in state.items():
+            if torch.is_tensor(state_value):
+                nan_debug_require_finite(
+                    tag,
+                    "optimizer_state[{}].{}".format(param_idx, state_name),
+                    state_value)
     
 retrain_train_step = 0
 
@@ -384,26 +481,47 @@ def retrain(file_data, file_pos):
         optimizer.zero_grad()
         ret = model(data, tgt_len, *mems)
         output, mems = ret[0], ret[1:]
+        nan_tag = "retrain step={}".format(retrain_train_step)
+        if nan_debug_active(retrain_train_step):
+            nan_debug_summarize_tensor(nan_tag, "output", output)
+            nan_debug_require_finite(nan_tag, "output", output)
 
         logit = F.log_softmax(output, -1)
+        if nan_debug_active(retrain_train_step):
+            nan_debug_summarize_tensor(nan_tag, "logit", logit)
+            nan_debug_require_finite(nan_tag, "logit", logit)
         logit = torch.reshape(logit, (tgt_len * batch_size, logit.size(2)))
         loss = F.nll_loss(logit, target, reduction='none')
+        if nan_debug_active(retrain_train_step):
+            nan_debug_summarize_tensor(nan_tag, "target", target)
+            nan_debug_summarize_tensor(nan_tag, "loss", loss)
+            nan_debug_require_finite(nan_tag, "loss", loss)
         
         n_bits += loss.float().sum().item() / math.log(2)
         loss = loss.float().mean().type_as(loss)
         if args.fp16:
             with apex.amp.scale_loss(loss, optimizer) as scaled_loss:
                 scaled_loss.backward()
-            torch.nn.utils.clip_grad_norm_(apex.amp.master_params(optimizer),
-                                           args.clip)
+            if nan_debug_active(retrain_train_step):
+                nan_debug_check_model(nan_tag + " after backward", check_grads=True)
+            grad_norm = torch.nn.utils.clip_grad_norm_(apex.amp.master_params(optimizer),
+                                                       args.clip)
         else:
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+            if nan_debug_active(retrain_train_step):
+                nan_debug_check_model(nan_tag + " after backward", check_grads=True)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+        if nan_debug_active(retrain_train_step):
+            nan_debug_summarize_tensor(nan_tag, "grad_norm", grad_norm)
+            nan_debug_check_model(nan_tag + " after clip_grad_norm_", check_grads=True)
 
         # simpler than an explicit LR scheduler
         optimizer.param_groups[0]['lr'] = eval_lr_schedule(retrain_train_step, retrain_lr_schedule)
             
         optimizer.step()
+        if nan_debug_active(retrain_train_step):
+            nan_debug_check_model(nan_tag + " after optimizer.step")
+            nan_debug_check_optimizer_state(nan_tag + " after optimizer.step")
         
         n_syms = (stream_pos - last_disp_pos) * batch_size
         if n_syms >= args.log_interval:
@@ -529,6 +647,10 @@ def train():
             optimizer.zero_grad()
             ret = model(data, tgt_len, *mems)
             output, mems = ret[0], ret[1:]
+            nan_tag = "train step={}".format(train_step)
+            if nan_debug_active(train_step):
+                nan_debug_summarize_tensor(nan_tag, "output", output)
+                nan_debug_require_finite(nan_tag, "output", output)
 
             if tgt_len == 1:
                 prob = F.softmax(output.detach(), -1)
@@ -560,23 +682,44 @@ def train():
             # compute the loss
             target = torch.LongTensor(target0).to(device)
             logit = F.log_softmax(output, -1)
+            if nan_debug_active(train_step):
+                nan_debug_summarize_tensor(nan_tag, "logit", logit)
+                nan_debug_require_finite(nan_tag, "logit", logit)
             logit = torch.reshape(logit, (tgt_len * batch_size, logit.size(2)))
             loss = F.nll_loss(logit, target, reduction='none')
-            
+
+            if nan_debug_active(train_step):
+                nan_debug_summarize_tensor(nan_tag, "target", target)
+                nan_debug_summarize_tensor(nan_tag, "loss", loss)
+                nan_debug_require_finite(nan_tag, "loss", loss)
+            if math.isnan(n_output_bits):
+                raise RuntimeError("n_output_bits is NaN before adding the current loss")
             n_output_bits += loss.float().sum().item() / math.log(2)
+            if math.isnan(n_output_bits):
+                raise RuntimeError("n_output_bits became NaN after adding the current loss")
             loss = loss.float().mean().type_as(loss)
             if args.fp16:
                 with apex.amp.scale_loss(loss, optimizer) as scaled_loss:
                     scaled_loss.backward()
-                torch.nn.utils.clip_grad_norm_(apex.amp.master_params(optimizer),
-                                               args.clip)
+                if nan_debug_active(train_step):
+                    nan_debug_check_model(nan_tag + " after backward", check_grads=True)
+                grad_norm = torch.nn.utils.clip_grad_norm_(apex.amp.master_params(optimizer),
+                                                           args.clip)
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+                if nan_debug_active(train_step):
+                    nan_debug_check_model(nan_tag + " after backward", check_grads=True)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+            if nan_debug_active(train_step):
+                nan_debug_summarize_tensor(nan_tag, "grad_norm", grad_norm)
+                nan_debug_check_model(nan_tag + " after clip_grad_norm_", check_grads=True)
 
             # simpler than an explicit LR scheduler
             optimizer.param_groups[0]['lr'] = eval_lr_schedule(train_step, lr_schedule)
             optimizer.step()
+            if nan_debug_active(train_step):
+                nan_debug_check_model(nan_tag + " after optimizer.step")
+                nan_debug_check_optimizer_state(nan_tag + " after optimizer.step")
 
             # statistics
             n_input_symbs += batch_size * tgt_len
@@ -631,4 +774,3 @@ if args.profiler:
     print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=20))
 else:
     train()
-
