@@ -22,13 +22,13 @@ cmpfile=${file}.bin
 ppoutfile=${file}.ppout
 outfile=${file}.out
 
-if [ "$cmd" == "c" ]; then
-  if [ "$file" == "enwik8" ]; then
-      ./preprocess c $vocfile $infile $ppfile 16384 64
-  else
-      ./preprocess c $vocfile $infile $ppfile 16384 512
-  fi
-fi
+# if [ "$cmd" == "c" ]; then
+#   if [ "$file" == "enwik8" ]; then
+#       ./preprocess c $vocfile $infile $ppfile 16384 64
+#   else
+#       ./preprocess c $vocfile $infile $ppfile 16384 512
+#   fi
+# fi
 
 if [ "$cmd" == "c" ]; then
     nncp_args="--input $ppfile --output $cmpfile"

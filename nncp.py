@@ -73,7 +73,7 @@ parser.add_argument('--cuda', action='store_true',
                     help='use CUDA')
 parser.add_argument('--pre_lnorm', action='store_true',
                     help='apply LayerNorm to the input instead of the output')
-parser.add_argument('--log-interval', type=int, default=100000,
+parser.add_argument('--log-interval', type=int, default=100,
                     help='report interval')
 parser.add_argument('--work_dir', default='LM-TFM', type=str,
                     help='experiment directory.')
@@ -129,7 +129,8 @@ if args.output is None:
         args.output = os.path.join(args.work_dir, "out.bin")
     
 # enable deterministic behavior
-torch.set_deterministic(True)
+torch.use_deterministic_algorithms(True)
+# torch.set_deterministic(True)
 
 # Set the random seed manually for reproducibility.
 np.random.seed(args.seed)
@@ -583,14 +584,13 @@ def train():
             if n_input_symbs - last_n_input_symbs >= args.log_interval or is_last_step:
                 show_header()
                 cur_time = time.time()
-                log_str = "  {:8d} {:10d} {:10.0f} {:6.3f} {:6.3f} {:6.2f} {:8.3g}". \
-                          format(train_step,
-                                 n_input_symbs,
-                                 n_output_bits / 8,
-                                 (n_output_bits - last_n_output_bits) / (n_input_symbs - last_n_input_symbs),
-                                 n_output_bits / n_input_symbs,
-                                 (n_input_symbs - last_n_input_symbs) / ((cur_time - last_time) * 1000.0),
-                                 optimizer.param_groups[0]['lr'])
+                log_str = f"  {train_step=:8d}" + \
+                          f" {n_input_symbs=:10d}" + \
+                          f" {(n_output_bits / 8)=:10.0f}" + \
+                          f"{(n_output_bits - last_n_output_bits) / (n_input_symbs - last_n_input_symbs)=:6.3f}" + \
+                          f"{(n_output_bits / n_input_symbs)=:6.3f}" + \
+                          f"{(n_input_symbs - last_n_input_symbs) / ((cur_time - last_time) * 1000.0)=:6.2f}" + \
+                          f"{optimizer.param_groups[0]['lr']=:8.3g}"
                 logging(log_str)
                 if plot_file is not None:
                     plot_file.write("{:10d} {:10.0f}\n".format(n_input_symbs,
