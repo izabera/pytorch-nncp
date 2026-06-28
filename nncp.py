@@ -523,9 +523,10 @@ def train():
             with torch.amp.autocast('cuda', enabled=args.fp16, dtype=torch.float16):
                 ret = model(data, tgt_len, *mems)
             output, mems = ret[0], ret[1:]
+            logit = F.log_softmax(output.float(), -1)
 
             if tgt_len == 1:
-                prob = F.softmax(output.detach().float(), -1)
+                prob = logit.detach().exp()
                 # convert to cumulative frequency table
                 freq = torch.round(prob * 10000000).int()
                 freq = torch.max(freq, freq.new_ones(freq.size()))
@@ -553,7 +554,6 @@ def train():
                 
             # compute the loss
             target = torch.LongTensor(target0).to(device)
-            logit = F.log_softmax(output.float(), -1)
             logit = torch.reshape(logit, (tgt_len * batch_size, logit.size(2)))
             loss = F.nll_loss(logit, target, reduction='none')
             
